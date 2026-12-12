@@ -39,7 +39,7 @@ LABELS = {
 
     "t1_1":      r"(Step 1) Restriction",
     "t1_2":      r"restrict to $\mathcal{V}_s$, $J_\lambda^*(x_e)=0$",
-    "t1_c":      r"$O(|\mathcal{E}|)$",
+    "t1_c":      r"$O(|\mathcal{E}_{\mathcal{G}}|)$",
 
     "t2_1":      r"(Step 2) Condensation",
     "t2_2":      r"build the DAG $\mathcal{G}_{\mathrm{scc}}$",
@@ -54,7 +54,7 @@ LABELS = {
 
     "dia_1":     r"beneficial cycle in $S$?",
     "dia_2":     r"sweeps of $T$ from $e$",
-    "dia_c":     r"w/o BC: $O(M|S|D(S))$",
+    "dia_c":     r"w/o BC: $O(M|S|(D(S)+1))$",
     "dia_c2":    r"with BC: $O(M|S|^2)$",
 
     "yes":       r"yes",
@@ -75,8 +75,8 @@ LABELS = {
     "exit":      r"all $S$ solved",
 
     "out_1":     r"output",
-    "out_2":     r"recover $\mu(x)$ from $J_\lambda^*$",
-    "out_3":     r"$O(M|\mathcal{V}_s|)$",
+    "out_2":     r"recover $K_0$ from $J_\lambda^*$",
+    "out_3":     r"$O(M|\mathcal{V}_s|\log(|\mathcal{V}_s|+1))$",
 
 }
 

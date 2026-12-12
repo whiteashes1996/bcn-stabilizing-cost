@@ -1,0 +1,106 @@
+{
+  "boundary_family": [
+    {
+      "lambda": "1/2",
+      "c": "6",
+      "I_star": [
+        "a",
+        "y"
+      ],
+      "stay": {
+        "a": "2",
+        "y": "7"
+      },
+      "V_star": {
+        "a": "12/7",
+        "p": "24/7",
+        "y": "48/7"
+      },
+      "J_fold": {
+        "a": "7/4",
+        "p": "7/2",
+        "y": "7"
+      },
+      "J_star": {
+        "a": "2",
+        "p": "7/2",
+        "y": "7"
+      },
+      "beneficial": [
+        {
+          "cycle": [
+            "a",
+            "p",
+            "y"
+          ],
+          "g_loop": "3/2",
+          "threshold": "7/4"
+        }
+      ],
+      "gap_fold_vs_star_at_a": "1/4"
+    },
+    {
+      "lambda": "1/2",
+      "c": "7",
+      "I_star": [
+        "a",
+        "y"
+      ],
+      "stay": {
+        "a": "2",
+        "y": "8"
+      },
+      "V_star": {
+        "a": "2",
+        "p": "4",
+        "y": "8"
+      },
+      "J_fold": {
+        "a": "2",
+        "p": "4",
+        "y": "8"
+      },
+      "J_star": {
+        "a": "2",
+        "p": "4",
+        "y": "8"
+      },
+      "beneficial": [],
+      "gap_fold_vs_star_at_a": "0"
+    },
+    {
+      "lambda": "1/2",
+      "c": "8",
+      "I_star": [
+        "a",
+        "y"
+      ],
+      "stay": {
+        "a": "2",
+        "y": "9"
+      },
+      "V_star": {
+        "a": "2",
+        "p": "9/2",
+        "y": "9"
+      },
+      "J_fold": {
+        "a": "2",
+        "p": "9/2",
+        "y": "9"
+      },
+      "J_star": {
+        "a": "2",
+        "p": "9/2",
+        "y": "9"
+      },
+      "beneficial": [],
+      "gap_fold_vs_star_at_a": "0"
+    }
+  ],
+  "random_search": {
+    "n_trials": 120,
+    "checked_feasible": 83,
+    "violations": []
+  }
+}
