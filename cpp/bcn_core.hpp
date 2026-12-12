@@ -48,6 +48,13 @@ inline bool close(double a, double b) {
   return std::fabs(a - b) <= EPS * std::max({1.0, std::fabs(a), std::fabs(b)});
 }
 
+inline double rel_diff(double a, double b) {
+  const bool ia = is_inf(a), ib = is_inf(b);
+  if (ia && ib) return 0.0;
+  if (ia || ib) return INFV;
+  return std::fabs(a - b) / std::max({1.0, std::fabs(a), std::fabs(b)});
+}
+
 #ifdef __APPLE__
 // mach_absolute_time reads the cycle counter directly (~5 ns per call vs
 // ~20 ns for steady_clock): with five timing spans per component and mostly
@@ -152,23 +159,25 @@ inline void condense(const Graph& g, const std::vector<u8>& in_R, u32 xe,
         onstack[v] = 1;
       }
       bool descended = false;
-      for (u32 u = ui; u < M; ++u) {
-        const u32 w = g.nxt[(u64)v * M + u];
-        if (!in_R[w]) continue;
-        bool dup = false;  // dedup distinct targets (M <= 8: linear scan ok)
-        for (u32 u2 = 0; u2 < u; ++u2)
-          if (in_R[g.nxt[(u64)v * M + u2]] && g.nxt[(u64)v * M + u2] == w) {
-            dup = true;
+      if (v != xe) {
+        for (u32 u = ui; u < M; ++u) {
+          const u32 w = g.nxt[(u64)v * M + u];
+          if (!in_R[w]) continue;
+          bool dup = false;  // dedup distinct targets (M <= 8: linear scan ok)
+          for (u32 u2 = 0; u2 < u; ++u2)
+            if (in_R[g.nxt[(u64)v * M + u2]] && g.nxt[(u64)v * M + u2] == w) {
+              dup = true;
+              break;
+            }
+          if (dup) continue;
+          if (index[w] == UNSET) {
+            work.back().second = u + 1;
+            work.push_back({w, 0});
+            descended = true;
             break;
           }
-        if (dup) continue;
-        if (index[w] == UNSET) {
-          work.back().second = u + 1;
-          work.push_back({w, 0});
-          descended = true;
-          break;
+          if (onstack[w]) low[v] = std::min(low[v], index[w]);
         }
-        if (onstack[w]) low[v] = std::min(low[v], index[w]);
       }
       if (descended) continue;
       if (low[v] == index[v]) {
@@ -190,7 +199,7 @@ inline void condense(const Graph& g, const std::vector<u8>& in_R, u32 xe,
   }
   // Reverse-topological-order check on every cross-component arc (always on).
   for (u32 x = 0; x < N; ++x) {
-    if (!in_R[x]) continue;
+    if (!in_R[x] || x == xe) continue;
     for (u32 u = 0; u < M; ++u) {
       const u32 y = g.nxt[(u64)x * M + u];
       if (!in_R[y]) continue;
@@ -559,8 +568,11 @@ inline void tight_backward_bfs(const Comp& c,
 struct DetectOut {
   bool has_cycle = false;
   std::vector<double> V;
-  double margin = 0.0;
+  double margin = 0.0;            // min rejected normalized residual
+  double max_accepted_rel = 0.0;  // max accepted normalized residual
+  double bellman_rel_resid = 0.0; // max Bellman normalized residual
   bool has_margin = false;
+  bool needs_exact_recheck = false;
   u32 pi_steps = 0;
 };
 
@@ -573,6 +585,8 @@ inline void detect_via_pi(const Comp& c, double lam, DetectOut& out,
   acts.assign(n, {});
   out.has_margin = false;
   out.margin = 0.0;
+  out.max_accepted_rel = 0.0;
+  out.bellman_rel_resid = 0.0;
   for (size_t i = 0; i < n; ++i) {
     double best = INFV;
     bool any = false;
@@ -589,14 +603,17 @@ inline void detect_via_pi(const Comp& c, double lam, DetectOut& out,
       any = true;
     }
     if (!any) continue;
-    // pass 2: tight set + margin
+    const double br = rel_diff(out.V[i], best);
+    if (br > out.bellman_rel_resid) out.bellman_rel_resid = br;
+    // pass 2: tight set + normalized accepted/rejected diagnostics (Remark 4.5)
     if (!is_inf(c.e[i])) {
-      if (close(c.e[i], best))
+      const double rd = rel_diff(c.e[i], best);
+      if (close(c.e[i], best)) {
         acts[i].push_back(-1);
-      else {
-        const double gap = c.e[i] - best;
-        if (!out.has_margin || gap < out.margin) {
-          out.margin = gap;
+        if (rd > out.max_accepted_rel) out.max_accepted_rel = rd;
+      } else {
+        if (!out.has_margin || rd < out.margin) {
+          out.margin = rd;
           out.has_margin = true;
         }
       }
@@ -605,12 +622,13 @@ inline void detect_via_pi(const Comp& c, double lam, DetectOut& out,
       const double vy = out.V[c.a_yl[a]];
       if (is_inf(vy)) continue;
       const double val = c.a_w[a] + lam * vy;
-      if (close(val, best))
+      const double rd = rel_diff(val, best);
+      if (close(val, best)) {
         acts[i].push_back((int)a);
-      else {
-        const double gap = val - best;
-        if (!out.has_margin || gap < out.margin) {
-          out.margin = gap;
+        if (rd > out.max_accepted_rel) out.max_accepted_rel = rd;
+      } else {
+        if (!out.has_margin || rd < out.margin) {
+          out.margin = rd;
           out.has_margin = true;
         }
       }
@@ -623,6 +641,10 @@ inline void detect_via_pi(const Comp& c, double lam, DetectOut& out,
       out.has_cycle = true;
       break;
     }
+  out.needs_exact_recheck =
+      (out.max_accepted_rel > 1e-12) ||
+      (out.has_margin && out.margin < 100.0 * EPS) ||
+      (out.bellman_rel_resid > EPS);
 }
 
 // ---------------------------------------------------------------------------
@@ -630,10 +652,12 @@ inline void detect_via_pi(const Comp& c, double lam, DetectOut& out,
 // H(v,{v}) = e(v);  H(v,W) = min{e(v), min over internal (v,u,y), y in W\{v}:
 // g + lam*H(y, W\{v})}.  Subsets ascending by popcount; cap 20 (floating),
 // identical to methods.py.  first_arc: -1 exit, >=0 arc index.
+// Also extracts complete simple local paths per entry before releasing CH.
 // ---------------------------------------------------------------------------
 struct CoreOut {
-  std::vector<double> J;      // local
-  std::vector<int> first_arc; // local
+  std::vector<double> J;                     // local
+  std::vector<int> first_arc;                // local
+  std::vector<std::vector<std::pair<u32, int>>> paths; // per-entry simple path
   u64 evals = 0;
 };
 
@@ -682,9 +706,21 @@ inline void solve_core(const Comp& c, double lam, CoreOut& out,
   const u64 full = size - 1;
   out.J.assign(n, INFV);
   out.first_arc.assign(n, -1);
+  out.paths.assign(n, {});
   for (u32 i = 0; i < n; ++i) {
     out.J[i] = H[full * n + i];
     out.first_arc[i] = (CH[full * n + i] == -2) ? -1 : CH[full * n + i];
+    if (is_inf(out.J[i])) continue;
+    u64 mask = full;
+    u32 cur = i;
+    while (true) {
+      const i32 ch = CH[mask * n + cur];
+      const int act = (ch == -2) ? -1 : (int)ch;
+      out.paths[i].push_back({cur, act});
+      if (act < 0) break;
+      mask ^= (1ull << cur);
+      cur = c.a_yl[act];
+    }
   }
 }
 
@@ -755,7 +791,13 @@ struct CompRecord {
   bool has_cycle = false, sweep_verdict = false, disagreement = false;
   u32 sweeps = 0, strict_sweeps = 0;
   double margin = 0.0;
+  double max_accepted_rel = 0.0;
+  double bellman_rel_resid = 0.0;
   bool has_margin = false;
+  bool needs_exact_recheck = false;
+  bool joint = true;
+  double s_star = 0.0;
+  u32 h_star = 0;
   u64 core_evals = 0;  // 0 for benign components
 };
 
@@ -767,53 +809,158 @@ struct MasterOut {
   std::vector<CompRecord> records;
   double t_reach = 0, t_scc = 0, t_fold = 0, t_sweep = 0, t_detect = 0,
          t_core = 0, t_recover = 0, t_book = 0, t_master = 0;
-  // t_book: per-component bookkeeping (label write-back, records) -- kept as
-  // its own column so the seven algorithmic stages plus t_book account for
-  // t_master to <5% (acceptance B9).
   double min_margin = 0.0;
   bool has_min_margin = false;
+  bool joint_optimal = true;
+  double sigma = 0.0;
 };
 
-// Algorithm recover (methods.recover), one component.
+// Algorithm 4.2 (methods.recover_component_alg42), one component.
+// First tests G_0(S) via backward BFS. If incomplete, drops self-loops and
+// deduplicates parallel arcs to G~_S, binary-searches for the minimum
+// threshold s*(S) >= 0, and returns a backward BFS in-tree of G_eps(s*(S)).
 inline void recover_component(const Graph& g, const std::vector<u8>& in_R,
                               const Cond& cd, u32 cid, u32 xe, double lam,
-                              const std::vector<double>& J, bool has_cycle,
-                              const std::vector<int>* first_arc, Workspace& ws,
+                              const std::vector<double>& J, Workspace& ws,
                               Comp& c, std::vector<std::vector<int>>& acts,
                               std::vector<u8>& good, std::vector<int>& tree,
-                              std::vector<i32>& mu_u, std::vector<i32>& mu_y) {
+                              std::vector<i32>& mu_u, std::vector<i32>& mu_y,
+                              bool& out_joint, double& out_s_star,
+                              u32& out_h_star) {
   fold(g, in_R, cd, cid, xe, lam, J, ws, c);
   const size_t n = c.n();
-  std::vector<int> comp_pol;
-  if (!has_cycle) {
-    acts.assign(n, {});
+  acts.assign(n, {});
+  for (size_t i = 0; i < n; ++i) {
+    const double jx = J[c.S[i]];
+    if (!is_inf(c.e[i]) && close(c.e[i], jx)) acts[i].push_back(-1);
+    for (u32 a = c.aoff[i]; a < c.aoff[i + 1]; ++a) {
+      const double jy = J[c.S[c.a_yl[a]]];
+      if (is_inf(jy)) continue;
+      if (close(c.a_w[a] + lam * jy, jx)) acts[i].push_back((int)a);
+    }
+  }
+  tight_backward_bfs(c, acts, good, tree);
+  size_t reached = 0;
+  for (size_t i = 0; i < n; ++i) reached += (good[i] != 0);
+
+  if (reached == n) {
+    out_joint = true;
+    out_s_star = 0.0;
+    out_h_star = 0;
+  } else {
+    // Build deduplicated simple digraph G~_S: drop self-loops, keep one
+    // min-excess arc per (i, j) (j = n encodes omega).
+    struct DedupArc {
+      u32 from;
+      u32 to;   // n for omega
+      int act;  // -1 for exit, >=0 arc index
+      double eps;
+    };
+    std::vector<DedupArc> dedup;
+    dedup.reserve(c.na() + n);
+    std::vector<int> best_idx(n + 1, -1);
+    std::vector<u32> touched;
     for (size_t i = 0; i < n; ++i) {
       const double jx = J[c.S[i]];
-      if (close(c.e[i], jx)) acts[i].push_back(-1);
-      for (u32 a = c.aoff[i]; a < c.aoff[i + 1]; ++a) {
-        const double jy = J[c.S[c.a_yl[a]]];
-        if (is_inf(jy)) continue;
-        if (close(c.a_w[a] + lam * jy, jx)) acts[i].push_back((int)a);
+      touched.clear();
+      if (!is_inf(c.e[i]) && !is_inf(jx)) {
+        const double ex_eps = c.e[i] - jx;
+        best_idx[n] = (int)dedup.size();
+        touched.push_back((u32)n);
+        dedup.push_back({(u32)i, (u32)n, -1, ex_eps});
       }
+      for (u32 a = c.aoff[i]; a < c.aoff[i + 1]; ++a) {
+        const u32 yl = c.a_yl[a];
+        if (yl == i) continue;  // drop self-loops
+        const double jy = J[c.S[yl]];
+        if (is_inf(jy) || is_inf(jx)) continue;
+        const double ae = c.a_w[a] + lam * jy - jx;
+        if (best_idx[yl] < 0) {
+          best_idx[yl] = (int)dedup.size();
+          touched.push_back(yl);
+          dedup.push_back({(u32)i, yl, (int)a, ae});
+        } else if (lt(ae, dedup[best_idx[yl]].eps)) {
+          dedup[best_idx[yl]].act = (int)a;
+          dedup[best_idx[yl]].eps = ae;
+        }
+      }
+      for (u32 t : touched) best_idx[t] = -1;
     }
-    tight_backward_bfs(c, acts, good, tree);
-    comp_pol = tree;
-  } else {
-    comp_pol = *first_arc;
-    if (selection_trapped(c, comp_pol)) proper_in_tree(c, lam, comp_pol);
+
+    std::vector<double> cands;
+    cands.push_back(0.0);
+    for (const auto& da : dedup)
+      if (lt(0.0, da.eps)) cands.push_back(da.eps);
+    std::sort(cands.begin(), cands.end());
+    cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+
+    std::vector<u32> dist(n, 0);
+    auto run_probe = [&](double thresh) -> bool {
+      acts.assign(n, {});
+      for (const auto& da : dedup) {
+        if (!lt(thresh, da.eps)) acts[da.from].push_back(da.act);
+      }
+      good.assign(n, 0);
+      tree.assign(n, -2);
+      dist.assign(n, 0);
+      std::vector<std::vector<std::pair<u32, int>>> pred(n);
+      std::vector<u32> q;
+      for (size_t i = 0; i < n; ++i) {
+        for (int a : acts[i]) {
+          if (a == -1) {
+            if (!good[i]) {
+              good[i] = 1;
+              tree[i] = -1;
+              dist[i] = 1;
+              q.push_back((u32)i);
+            }
+          } else {
+            pred[c.a_yl[a]].push_back({(u32)i, a});
+          }
+        }
+      }
+      for (size_t h = 0; h < q.size(); ++h) {
+        const u32 y = q[h];
+        for (auto& [x, a] : pred[y]) {
+          if (!good[x]) {
+            good[x] = 1;
+            tree[x] = a;
+            dist[x] = dist[y] + 1;
+            q.push_back(x);
+          }
+        }
+      }
+      return q.size() == n;
+    };
+
+    size_t lo = 0, hi = cands.size() - 1;
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      if (run_probe(cands[mid]))
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+    out_joint = false;
+    out_s_star = cands[lo];
+    const bool ok = run_probe(out_s_star);
+    (void)ok;
+    out_h_star = 0;
+    for (u32 d : dist)
+      if (d > out_h_star) out_h_star = d;
   }
+
   for (size_t i = 0; i < n; ++i) {
-    const int a = comp_pol[i];
+    const int a = tree[i];
     if (a == -2) continue;
     const u32 x = c.S[i];
     if (a == -1) {
-      // resolve the folded exit to the ctx-cheapest concrete arc leaving S
       double bx = INFV;
       i32 bu = -1, by = -1;
       for (u32 u = 0; u < g.M; ++u) {
         const u32 y = g.nxt[(u64)x * g.M + u];
         if (!in_R[y]) continue;
-        if (ws.inS(y)) continue;  // y in S (terminal S excludes xe already)
+        if (ws.inS(y)) continue;
         const double jy = J[y];
         if (is_inf(jy)) continue;
         const double val = g.cost[(u64)x * g.M + u] + lam * jy;
@@ -842,6 +989,8 @@ inline void run_master(const Graph& g, u32 xe, i32 ue, double lam,
   out.bc_count = out.disagreements = 0;
   out.has_min_margin = false;
   out.min_margin = 0.0;
+  out.joint_optimal = true;
+  out.sigma = 0.0;
   out.t_book = 0.0;
   out.Vs_size = reverse_reachable(g, xe, out.in_R);
   double tb = now_s();
@@ -923,7 +1072,10 @@ inline void run_master(const Graph& g, u32 xe, i32 ue, double lam,
     rec.sweeps = easy.sweeps;
     rec.strict_sweeps = easy.strict_sweeps;
     rec.margin = det.margin;
+    rec.max_accepted_rel = det.max_accepted_rel;
+    rec.bellman_rel_resid = det.bellman_rel_resid;
     rec.has_margin = det.has_margin;
+    rec.needs_exact_recheck = det.needs_exact_recheck;
     rec.core_evals = verdict ? core.evals : 0;
     if (det.has_margin &&
         (!out.has_min_margin || det.margin < out.min_margin)) {
@@ -934,12 +1086,21 @@ inline void run_master(const Graph& g, u32 xe, i32 ue, double lam,
     out.t_book += now_s() - t;
   }
   t = now_s();
+  size_t rec_idx = 0;
   for (u32 cid = 0; cid < cd.ncomp; ++cid) {
     const u32 sz = cd.off[cid + 1] - cd.off[cid];
     if (cd.comp_of[xe] == cid && sz == 1) continue;
-    recover_component(g, out.in_R, cd, cid, xe, lam, out.J, cyc_by_cid[cid],
-                      &first_by_cid[cid], ws, c, acts, good, tree, out.mu_u,
-                      out.mu_y);
+    bool c_joint = true;
+    double c_s_star = 0.0;
+    u32 c_h_star = 0;
+    recover_component(g, out.in_R, cd, cid, xe, lam, out.J, ws, c, acts, good,
+                      tree, out.mu_u, out.mu_y, c_joint, c_s_star, c_h_star);
+    out.records[rec_idx].joint = c_joint;
+    out.records[rec_idx].s_star = c_s_star;
+    out.records[rec_idx].h_star = c_h_star;
+    if (!c_joint) out.joint_optimal = false;
+    if (lt(out.sigma, c_s_star)) out.sigma = c_s_star;
+    ++rec_idx;
   }
   out.t_recover = now_s() - t;
   out.t_master = now_s() - t0;
