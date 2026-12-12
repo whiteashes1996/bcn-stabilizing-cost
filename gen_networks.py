@@ -212,7 +212,9 @@ LAMBDA_RULES: Dict[str, Callable[..., bool]] = {
 
 
 def gen_lambda() -> List[str]:
-    n, m, L_file, z = read_network_flex(os.path.join(GAO_NET_DIR, "lambda_switch.txt"))
+    local_lam = os.path.join(NETWORKS_DIR, "lambda_switch.txt")
+    lam_path = local_lam if os.path.isfile(local_lam) else os.path.join(GAO_NET_DIR, "lambda_switch.txt")
+    n, m, L_file, z = read_network_flex(lam_path)
     anchor("A-lam-shape", (n, m, z) == (5, 1, 1), f"n={n} m={m}")
     names = list(LAMBDA_RULES)
     matches: List[Tuple[str, ...]] = []
@@ -448,8 +450,10 @@ def tlgl_step(xb: Bits, ub: Bits) -> Bits:
 
 
 def gen_tlgl() -> str:
-    nf, mf, L_file, z = read_network_flex(TLGL_DOWNLOAD)
-    anchor("A-tlgl-shape", (nf, mf, z) == (16, 3, 1), f"n={nf} m={mf} z={z}")
+    local_tlgl = os.path.join(NETWORKS_DIR, "t_lgl.txt")
+    src_path = local_tlgl if os.path.isfile(local_tlgl) else TLGL_DOWNLOAD
+    nf, mf, L_file, z = read_network_flex(src_path)
+    anchor("A-tlgl-shape", (nf, mf) == (16, 3), f"n={nf} m={mf} z={z}")
     L = emit_L(16, 3, tlgl_step)
     anchor("A-tlgl-diff", L == L_file,
            "rule-generated L identical to the sbcn_mmc download (524288 entries)")

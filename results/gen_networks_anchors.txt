@@ -28,7 +28,7 @@ gen_networks: all anchors passed
   A-tlgl-x0 PASS  delta^58834 decodes to 0001101000101110 (Caspase, Apoptosis OFF)
 
   lambda switch node order (inferred): ['N', 'cI', 'cII', 'cIII', 'cro']
-  written: /Users/whiteashes/科研论文/镇定最小代价/simulations/networks/apoptosis.txt
-  written: /Users/whiteashes/科研论文/镇定最小代价/simulations/networks/mammalian_cc.txt
-  written: /Users/whiteashes/科研论文/镇定最小代价/simulations/networks/lac_operon.txt
-  written: /Users/whiteashes/科研论文/镇定最小代价/simulations/networks/t_lgl.txt
+  written: /Users/whiteashes/科研论文/minimum-stabilizing-cost/bcn-stabilizing-cost/networks/apoptosis.txt
+  written: /Users/whiteashes/科研论文/minimum-stabilizing-cost/bcn-stabilizing-cost/networks/mammalian_cc.txt
+  written: /Users/whiteashes/科研论文/minimum-stabilizing-cost/bcn-stabilizing-cost/networks/lac_operon.txt
+  written: /Users/whiteashes/科研论文/minimum-stabilizing-cost/bcn-stabilizing-cost/networks/t_lgl.txt

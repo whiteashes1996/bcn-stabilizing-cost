@@ -27,6 +27,7 @@ import platform
 import statistics
 import sys
 import time
+from collections import Counter
 from fractions import Fraction
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -308,6 +309,7 @@ def survey_row(cfg: dict, ctx: MM.NumericContext, lam: float = LAM) -> dict:
     adjR = MM.restricted_adjacency(G, R)
     mu_vi = MM.greedy_mu(V_vi, adjR, xe, lam, ctx, spec.next_state, ue=ue)
     imp_vi = MM.improper_states(spec.next_state, mu_vi, R, xe)
+    vi_endpoints = classify_improper_endpoints(mu_vi, R, xe)
     imp_pi = MM.improper_states(spec.next_state, mu_pi, R, xe)
     imp_master = MM.improper_states(spec.next_state, master.mu, R, xe)
 
@@ -331,7 +333,8 @@ def survey_row(cfg: dict, ctx: MM.NumericContext, lam: float = LAM) -> dict:
         "t_master_s": round(t_master, 5), "t_vi_s": round(t_vi, 5),
         "t_ratio_vi_master": round(t_vi / t_master, 3) if t_master > 0 else None,
         "k_vi": k_vi, "gap_states": gap,
-        "imp_vi": len(imp_vi), "imp_pi": len(imp_pi),
+        "imp_vi": len(imp_vi), "vi_endpoints": _fmt_endpoints(vi_endpoints),
+        "imp_pi": len(imp_pi),
         "imp_floyd": (len(imp_floyd) if imp_floyd is not None else "DNF"),
         "imp_master": len(imp_master),
         "min_margin": (min(margins) if margins else None),
@@ -346,13 +349,43 @@ def survey_row(cfg: dict, ctx: MM.NumericContext, lam: float = LAM) -> dict:
 # Module C: decoy cases
 # ---------------------------------------------------------------------------
 
+def classify_improper_endpoints(
+    mu: Dict[int, Tuple[int, int]], R: Set[int], xe: int
+) -> Dict[Tuple[int, ...], int]:
+    """Classify improper closed-loop trajectories by their terminal cycle
+    (sorted tuple of states on the cycle)."""
+    counts: Counter = Counter()
+    for x0 in R:
+        seq: List[int] = []
+        pos: Dict[int, int] = {}
+        cur = x0
+        while cur != xe and cur not in pos:
+            pos[cur] = len(seq)
+            seq.append(cur)
+            nxt = mu.get(cur)
+            if nxt is None:
+                break
+            cur = nxt[1]
+        if cur != xe and cur in pos:
+            cyc = tuple(sorted(seq[pos[cur]:]))
+            counts[cyc] += 1
+    return dict(counts)
+
+
+def _fmt_endpoints(ep: Dict[Tuple[int, ...], int]) -> str:
+    return "; ".join(
+        f"{'->'.join(map(str, k))}:{v}"
+        for k, v in sorted(ep.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+
+
 def _decoy_run(tag: str, spec, xe: int, ue: int, decoy_pairs: Set[Tuple[int, int]],
                Cu_t: Optional[Tuple[int, ...]], ctx: MM.NumericContext,
                exact_recheck: bool) -> dict:
     """Run the decoy-cost pipeline + VI parking analysis on one configuration."""
     base = BD.hamming_cost(spec, xe, ue)
     g_eps = BD.decoy_cost(base, decoy_pairs, DECOY_EPS)
-    Cu = (lambda _x, _a=Cu_t: _a) if Cu_t else None
+    Cu = BD.fixed_target_cu(spec, xe, ue, Cu_t)
     G = BD.make_stg(spec, g_eps, ctx, Cu=Cu)
     walk = pipeline_walk(G, xe, LAM, ctx, ue=ue)
     R = walk["R"]
@@ -366,6 +399,7 @@ def _decoy_run(tag: str, spec, xe: int, ue: int, decoy_pairs: Set[Tuple[int, int
     adjR = MM.restricted_adjacency(G, R)
     mu_vi = MM.greedy_mu(V_vi, adjR, xe, LAM, ctx, spec.next_state, ue=ue)
     parking = MM.improper_states(spec.next_state, mu_vi, R, xe)
+    vi_endpoints = classify_improper_endpoints(mu_vi, R, xe)
     V_pi, _mu_pi = MM.pi(G, R, xe, LAM, ctx)
 
     out = {
@@ -375,6 +409,7 @@ def _decoy_run(tag: str, spec, xe: int, ue: int, decoy_pairs: Set[Tuple[int, int
         "margin": dc["margin"], "regime": "solvable" if dc["solved"] else "detect-only",
         "complete": walk["complete"], "k_vi": k_vi,
         "vi_parking": sorted(parking), "n_parking": len(parking),
+        "vi_endpoints": _fmt_endpoints(vi_endpoints),
         "exact_recheck": None, "gap_states": None, "imp_master": None,
         "_walk": walk, "_G": G, "_Vpi": V_pi, "_R": R,
     }
@@ -659,6 +694,127 @@ def run(skip_tlgl: bool = False) -> dict:
         w.writeheader()
         w.writerows(milp_rows)
 
+    # ---------------- Module D2: self-loop pruning control experiment --------
+    ablation_rows: List[dict] = []
+    ablation_cases = [
+        ("ara-2in-decoy", ara_spec, 512, 11, {(9, 2)}, (2, 11), 9, True),
+        ("ara-16in-decoy", ara_spec, 512, 11, {(9, 2)}, None, 9, True),
+        ("lac-2in-decoy", lac, xe_lac, ue_lac, {(x_d_lac, u_d_lac)}, (ue_lac, u_d_lac), x_d_lac, True),
+        ("lac-6in-decoy", lac, xe_lac, ue_lac, {(x_d_lac, u_d_lac)}, None, x_d_lac, True),
+        ("mcc-cycle-decoy", mcc, xe_m, 2, {(x, 1) for x in cyc_states}, None, min(cyc_states), True),
+    ]
+    if not skip_tlgl:
+        ablation_cases.extend([
+            ("tlgl-natural", specs["t_lgl"], 65535, ue_t, set(), None, 58834, False),
+            ("tlgl-decoy", specs["t_lgl"], 65535, ue_t, {(58834, ue_t)}, None, 58834, False),
+        ])
+    for atag, aspec, axe, aue, apairs, acu, aanchor, use_exact in ablation_cases:
+        actx = MM.exact() if use_exact else ctx
+        alam = Fraction(1, 2) if use_exact else LAM
+        aeps = Fraction(1, 20) if use_exact else DECOY_EPS
+        abase = BD.hamming_cost(aspec, axe, aue)
+        ag = BD.decoy_cost(abase, apairs, aeps) if apairs else abase
+        G_orig = BD.make_stg(aspec, ag, actx, Cu=BD.fixed_target_cu(aspec, axe, aue, acu))
+        R_a = MM.reverse_reachable(G_orig, axe)
+        c_orig = MM.condense(G_orig, R_a, axe)
+        orig_comp_sz = len(c_orig.components[c_orig.comp_of[aanchor]])
+        G_trim = MM.prune_nontarget_self_loops(G_orig, axe)
+        t0 = time.perf_counter()
+        mr_trim = MM.run_master(G_trim, axe, alam, actx, ue=aue)
+        t_trim = time.perf_counter() - t0
+        bc_trim = [len(r.S) for r in mr_trim.records if r.has_cycle]
+        # Verify returned policy is proper and realizes J on the original graph
+        imp_orig = MM.improper_states(aspec.next_state, mr_trim.mu, R_a, axe)
+        assert not imp_orig, f"{atag}: trimmed policy improper on original graph"
+        ablation_rows.append({
+            "case": atag,
+            "M_eff": len(acu) if acu else len(aspec.inputs()),
+            "orig_comp_size": orig_comp_sz,
+            "trimmed_bc_count": len(bc_trim),
+            "trimmed_bc_sizes": ";".join(map(str, bc_trim)),
+            "J_anchor": str(mr_trim.J[aanchor]),
+            "t_trimmed_s": round(t_trim, 5),
+            "exact": use_exact,
+        })
+    with open(os.path.join(RESULTS, "exp16_selfloop_ablation.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(ablation_rows[0].keys()))
+        w.writeheader()
+        w.writerows(ablation_rows)
+
+    # ---------------- Module D3: full-graph vs component MILP comparison ----
+    import exp14_ex1_n4 as E1
+    milp_cmp_rows: List[dict] = []
+    cmp_specs = [
+        ("ex1-n4", None, E1.XE, E1.UE, None, None),
+        ("apoptosis", specs["apoptosis"],
+         next(c["xe"] for c in rows_cfg if c["key"] == "apoptosis"),
+         next(c["ue"] for c in rows_cfg if c["key"] == "apoptosis"), None, None),
+        ("lambda_switch", specs["lambda_switch"], 24, 2, None, None),
+        ("ara-restricted-decoy", ara_spec, 512, 11, {(9, 2)}, (2, 11)),
+        ("mcc-cycle-decoy", mcc, xe_m, 2, {(x, 1) for x in cyc_states}, None),
+    ]
+    for ctag, cspec, cxe, cue, cpairs, ccu in cmp_specs:
+        if ctag == "ex1-n4":
+            Gc = MM.stg_from_L(E1.L, E1.N, E1.M, E1.g, ctx)
+            # enforce absorbing target
+            Gc = MM.STG(ctx_name=ctx.name, states=set(Gc.states))
+            for xx in range(1, E1.N + 1):
+                for uu in ([cxe] if False else ([cue] if xx == cxe else [1, 2])):
+                    yy = E1.L[(uu - 1) * E1.N + (xx - 1)]
+                    Gc.add_arc(xx, uu, yy, ctx.num(E1.g(xx, uu)))
+            sample_src = 2
+        else:
+            cbase = BD.hamming_cost(cspec, cxe, cue)
+            cg = BD.decoy_cost(cbase, cpairs, DECOY_EPS) if cpairs else cbase
+            Gc = BD.make_stg(cspec, cg, ctx, Cu=BD.fixed_target_cu(cspec, cxe, cue, ccu))
+            sample_src = next(iter(cpairs))[0] if cpairs else next(x for x in MM.reverse_reachable(Gc, cxe) if x != cxe)
+        t0 = time.perf_counter()
+        mr_c = MM.run_master(Gc, cxe, LAM, ctx, ue=cue)
+        t_pipe_all = time.perf_counter() - t0
+        # Full-graph MILP on V_s \ {xe} with xe as omega
+        S_full = mr_c.Vs - {cxe}
+        int_full: MM.Internal = {}
+        e_full: MM.ExitW = {x: INF for x in S_full}
+        for x in S_full:
+            arcs_x = []
+            for u, y, w in Gc.out.get(x, []):
+                if y == cxe:
+                    if ctx.lt(w, e_full[x]):
+                        e_full[x] = w
+                elif y in S_full:
+                    arcs_x.append((u, y, w))
+            int_full[x] = arcs_x
+        # Single-source full-graph MILP (sample_src)
+        t0 = time.perf_counter()
+        st1, val1 = MM._milp_single_source(sample_src, sorted(S_full), int_full, e_full, LAM, ctx, 30.0)
+        t_full_1 = time.perf_counter() - t0
+        agree_1 = (st1 == "Optimal" and abs(float(val1) - float(mr_c.J[sample_src])) <= 1e-6 * max(1.0, abs(float(mr_c.J[sample_src]))))
+        # All-states full-graph MILP only when |V_s| <= 32
+        if len(S_full) <= 32:
+            t0 = time.perf_counter()
+            res_all = MM.milp_oracle(S_full, int_full, e_full, LAM, ctx)
+            t_full_all = time.perf_counter() - t0
+            cov_all = len(res_all) / len(S_full)
+            agree_all = all(abs(float(res_all[x]) - float(mr_c.J[x])) <= 1e-6 * max(1.0, abs(float(mr_c.J[x]))) for x in res_all)
+        else:
+            t_full_all, cov_all, agree_all = None, None, None
+        milp_cmp_rows.append({
+            "instance": ctag,
+            "Vs": len(mr_c.Vs),
+            "sample_x0": sample_src,
+            "t_pipeline_all_s": round(t_pipe_all, 5),
+            "t_full_milp_1src_s": round(t_full_1, 4),
+            "full_milp_1src_status": st1,
+            "full_milp_1src_agree": agree_1,
+            "t_full_milp_all_s": round(t_full_all, 4) if t_full_all is not None else "n/a",
+            "full_milp_all_cov": cov_all if cov_all is not None else "n/a",
+            "full_milp_all_agree": agree_all if agree_all is not None else "n/a",
+        })
+    with open(os.path.join(RESULTS, "exp16_milp_comparison.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(milp_cmp_rows[0].keys()))
+        w.writeheader()
+        w.writerows(milp_cmp_rows)
+
     # ---------------- A9: numeric calibre (lambda = 0.9 margins) ------------
     margin_rows: List[dict] = []
     small_margin_rechecked = True
@@ -666,20 +822,22 @@ def run(skip_tlgl: bool = False) -> dict:
         cfg = next(c for c in rows_cfg if c["key"] == key)
         spec = cfg["spec"]
         g = BD.hamming_cost(spec, cfg["xe"], cfg["ue"])
-        G = BD.make_stg(spec, g, ctx)
+        G = BD.make_stg(spec, g, ctx, Cu=BD.fixed_target_cu(spec, cfg["xe"], cfg["ue"]))
         master9 = MM.run_master(G, cfg["xe"], LAM2, ctx, ue=cfg["ue"])
         for rec in master9.records:
             if rec.tight_margin is not None:
                 margin_rows.append({"network": key, "lambda": LAM2,
                                     "comp_size": len(rec.S),
                                     "tight_margin": rec.tight_margin,
+                                    "max_accepted_rel": rec.max_accepted_rel,
+                                    "needs_exact_recheck": rec.needs_exact_recheck,
                                     "disagreement": rec.disagreement})
         tiny = [rec for rec in master9.records
-                if rec.tight_margin is not None and rec.tight_margin < 1e-6]
+                if rec.needs_exact_recheck or (rec.tight_margin is not None and rec.tight_margin < 1e-6)]
         if tiny:
-            note(f"{key} lambda=0.9: {len(tiny)} components with margin < 1e-6 -> exact recheck")
+            note(f"{key} lambda=0.9: {len(tiny)} components flagged for exact recheck")
             gq = BD.hamming_cost(spec, cfg["xe"], cfg["ue"])
-            Gq = BD.make_stg(spec, gq, MM.exact())
+            Gq = BD.make_stg(spec, gq, MM.exact(), Cu=BD.fixed_target_cu(spec, cfg["xe"], cfg["ue"]))
             walkq = pipeline_walk(Gq, cfg["xe"], Fraction(9, 10), MM.exact(), ue=cfg["ue"])
             verd_q = {c["cid"]: c["verdict"] for c in walkq["comps"]}
             small_margin_rechecked &= all(not v for v in verd_q.values())

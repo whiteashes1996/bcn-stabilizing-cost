@@ -1,0 +1,6 @@
+instance,Vs,sample_x0,t_pipeline_all_s,t_full_milp_1src_s,full_milp_1src_status,full_milp_1src_agree,t_full_milp_all_s,full_milp_all_cov,full_milp_all_agree
+ex1-n4,14,2,0.00037,0.0254,Optimal,True,0.286,1.0,True
+apoptosis,3,3,0.00014,0.0146,Optimal,True,0.0281,1.0,True
+lambda_switch,31,1,0.00068,0.0424,Optimal,True,1.2715,1.0,True
+ara-restricted-decoy,512,9,1.4353,23.7469,Optimal,True,n/a,n/a,n/a
+mcc-cycle-decoy,512,316,0.06701,22.1343,Optimal,True,n/a,n/a,n/a

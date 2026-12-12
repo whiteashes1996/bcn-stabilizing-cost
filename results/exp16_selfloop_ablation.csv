@@ -1,0 +1,8 @@
+case,M_eff,orig_comp_size,trimmed_bc_count,trimmed_bc_sizes,J_anchor,t_trimmed_s,exact
+ara-2in-decoy,2,18,0,,91/8,0.01482,True
+ara-16in-decoy,16,107,0,,91/8,0.06554,True
+lac-2in-decoy,2,34,0,,29/2,0.03239,True
+lac-6in-decoy,6,105,0,,29/2,0.05404,True
+mcc-cycle-decoy,2,14,1,14,81/320,0.13229,True
+tlgl-natural,8,20,0,,16.125,2.27812,False
+tlgl-decoy,8,20,0,,16.125,2.33371,False

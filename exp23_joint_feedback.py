@@ -222,10 +222,73 @@ def _backward_tree(S: Set[int], arcs: Sequence[Arc]) -> Tuple[Set[int], Dict[int
     return good, tree
 
 
+def _threshold_tree(
+    S: Set[int], arcs: Sequence[Arc], ctx: MM.NumericContext
+) -> Tuple[MM.Num, int, Dict[int, Arc]]:
+    """Algorithm 4.2 failure branch: drop self-loops, keep one min-excess arc
+    per ordered endpoint pair (x, y), binary-search for the minimum threshold
+    s*(S) >= 0 making omega reachable from all of S, and return a backward BFS
+    in-tree at s*(S) with its hop depth h*(S)."""
+    best: Dict[Tuple[int, Optional[int]], Arc] = {}
+    for a in arcs:
+        x, y = a[1], a[2]
+        if y == x:
+            continue
+        key = (x, y)
+        if key not in best or ctx.lt(a[5], best[key][5]):
+            best[key] = a
+
+    zero = ctx.num(0)
+    cands = sorted({zero} | {a[5] for a in best.values() if ctx.lt(zero, a[5])})
+
+    def probe(thresh: MM.Num):
+        kept = [a for a in best.values() if not ctx.lt(thresh, a[5])]
+        kept.sort(key=lambda a: (a[1], -1 if a[3] is None else a[3]))
+        pred: Dict[Optional[int], List[Arc]] = defaultdict(list)
+        for arc in kept:
+            pred[arc[2]].append(arc)
+        good: Set[int] = set()
+        tree: Dict[int, Arc] = {}
+        dist: Dict[int, int] = {}
+        dq: deque = deque()
+        for arc in pred.get(None, []):
+            x = arc[1]
+            if x not in good and x in S:
+                good.add(x)
+                tree[x] = arc
+                dist[x] = 1
+                dq.append(x)
+        while dq:
+            y = dq.popleft()
+            for arc in pred.get(y, []):
+                x = arc[1]
+                if x not in good and x in S:
+                    good.add(x)
+                    tree[x] = arc
+                    dist[x] = dist[y] + 1
+                    dq.append(x)
+        return good, tree, dist
+
+    lo, hi = 0, len(cands) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        g_m, _t_m, _d_m = probe(cands[mid])
+        if g_m == S:
+            hi = mid
+        else:
+            lo = mid + 1
+    s_star = cands[lo]
+    good, tree, dist = probe(s_star)
+    assert good == S, "No path to omega in folded component"
+    h_star = max(dist.values()) if dist else 0
+    return s_star, h_star, tree
+
+
 def g0_test(comp: dict, J: Dict[int, MM.Num], lam, ctx: MM.NumericContext,
             repeat: bool = False) -> dict:
-    """Build G_0(S). The repeated timing is only for a beneficial-cycle
-    component that will be reported against its SolveCore time."""
+    """Algorithm 4.2 on a folded component: test G_0(S) first; on failure,
+    build the deduplicated threshold BFS in-tree at s*(S).  Also keeps the
+    legacy all-arc BFS tree for comparison."""
     def once():
         arcs = component_arcs(comp, J, lam, ctx)
         zero = [a for a in arcs if ctx.close(a[5], ctx.num(0))]
@@ -240,11 +303,21 @@ def g0_test(comp: dict, J: Dict[int, MM.Num], lam, ctx: MM.NumericContext,
         for _ in range(reps):
             once()
         t_test = (time.perf_counter() - t0) / reps
-    fallback_good, fallback = _backward_tree(comp["S"], arcs)
+    joint = (good == comp["S"])
+    legacy_good, legacy_fallback = _backward_tree(comp["S"], arcs)
+    if joint:
+        s_star, h_star, fallback = ctx.num(0), 0, tree
+        fallback_spans = True
+    else:
+        s_star, h_star, fallback = _threshold_tree(comp["S"], arcs, ctx)
+        fallback_spans = (set(fallback) == comp["S"])
     return {
         "arcs": arcs, "zero": zero, "good": good, "tree": tree,
-        "fallback": fallback, "fallback_spans": fallback_good == comp["S"],
-        "joint": good == comp["S"], "t_test": t_test,
+        "fallback": fallback, "fallback_spans": fallback_spans,
+        "legacy_fallback": legacy_fallback,
+        "legacy_spans": legacy_good == comp["S"],
+        "s_star": s_star, "h_star": h_star,
+        "joint": joint, "t_test": t_test,
     }
 
 
@@ -547,7 +620,7 @@ def _configs() -> List[dict]:
     global _CFG_CACHE
     if _CFG_CACHE is not None:
         return _CFG_CACHE
-    rows = {c["key"]: c for c in E16._mk_row_config()}
+    rows = {c["key"]: c for c in E16._mk_row_config(["t_lgl", "ara_operon", "mammalian_cc"])}
     tlgl = rows["t_lgl"]["spec"]
     ara = rows["ara_operon"]["spec"]
     mcc = rows["mammalian_cc"]["spec"]
@@ -574,7 +647,7 @@ def _build_cfg(cfg: dict, ctx: MM.NumericContext) -> MM.STG:
     base = BD.hamming_cost(cfg["spec"], cfg["xe"], cfg["ue"])
     eps = DECOY_EPS if ctx.name == "exact" else float(DECOY_EPS)
     g = BD.decoy_cost(base, cfg["decoy"], eps) if cfg["decoy"] else base
-    Cu = (lambda _x, _a=cfg["Cu"]: _a) if cfg["Cu"] else None
+    Cu = BD.fixed_target_cu(cfg["spec"], cfg["xe"], cfg["ue"], cfg["Cu"])
     return BD.make_stg(cfg["spec"], g, ctx, Cu=Cu)
 
 
@@ -582,6 +655,7 @@ def _row_for_component(cfg, comp, test, J, lam, ctx, gap_n, enum) -> dict:
     in_max, out_min = margins(test["arcs"], test["zero"], ctx)
     tree = test["tree"] if test["joint"] else test["fallback"]
     worst, n_pos, _per = component_excess(comp, tree, J, lam, ctx)
+    leg_worst, leg_npos, _ = component_excess(comp, test["legacy_fallback"], J, lam, ctx)
     return {
         "config": cfg["tag"],
         "states": " ".join(str(x) for x in sorted(comp["S"])),
@@ -594,8 +668,12 @@ def _row_for_component(cfg, comp, test, J, lam, ctx, gap_n, enum) -> dict:
         "joint": test["joint"],
         "has_cycle": comp["verdict"],
         "gap": gap_n,
+        "s_star": fmt(test["s_star"]),
+        "h_star": test["h_star"],
         "max_excess_S": fmt(worst),
         "n_excess_S": n_pos,
+        "legacy_excess_S": fmt(leg_worst),
+        "legacy_n_excess_S": leg_npos,
         "exc_star": fmt(enum["exc_star"]) if enum else "n/a",
         "n_trees": enum["n_trees"] if enum else "n/a",
         "n_pos_best": enum["n_pos_best"] if enum else "n/a",
