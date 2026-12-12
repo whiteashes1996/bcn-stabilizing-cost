@@ -263,16 +263,20 @@ class Condensation:
 
 
 def condense(G: STG, R: Set[State], xe: State) -> Condensation:
-    """Step 2: iterative Tarjan SCC on G|_R plus the condensation DAG.
+    """Step 2: iterative Tarjan SCC on G|_R (with xe absorbing) plus the
+    condensation DAG.
 
-    Tarjan pops a component only after everything reachable from it has been
-    popped, so the pop order IS the reverse topological order Algorithm
-    master needs (asserted on the DAG edges).  Complexity O(|R| + |E|).
+    Because C_u(x_e) = {u_e} (Sec. 2.1, Step 2), outgoing arcs from x_e to
+    other states are ignored during SCC condensation so {x_e} is always its
+    own singleton sink component (cid 0).  Tarjan pops a component only after
+    everything reachable from it has been popped, so the pop order IS the
+    reverse topological order Algorithm master needs.  Complexity O(|R| + |E|).
     No numerics involved; identical under both contexts.
     """
     sub = G.restrict(R)
     adj: Dict[State, List[State]] = {
-        v: sorted({y for _u, y, _w in sub.out.get(v, [])}) for v in R
+        v: ([] if v == xe else sorted({y for _u, y, _w in sub.out.get(v, [])}))
+        for v in R
     }
     index: Dict[State, int] = {}
     low: Dict[State, int] = {}
@@ -324,7 +328,7 @@ def condense(G: STG, R: Set[State], xe: State) -> Condensation:
     dag_edges = sorted({
         (comp_of[x], comp_of[y])
         for x, _u, y, _w in sub.arcs
-        if comp_of[x] != comp_of[y]
+        if x != xe and comp_of[x] != comp_of[y]
     })
     reverse_topo = list(range(len(components)))
     for a, b in dag_edges:

@@ -100,15 +100,21 @@ def load_network(name_or_path: str) -> NetworkSpec:
     nodes: List[str] = []
     inputs: List[str] = []
     valid: Optional[List[int]] = None
-    if name_or_path in _EXTERNAL:
+    local_path = (
+        name_or_path if os.path.sep in name_or_path
+        else os.path.join(NETWORKS_DIR, f"{name_or_path}.txt")
+    )
+    if os.path.isfile(local_path):
+        path = local_path
+        name = os.path.splitext(os.path.basename(path))[0]
+    elif name_or_path in _EXTERNAL:
         ext = _EXTERNAL[name_or_path]
         path = ext["path"]
         nodes, inputs = list(ext["nodes"]), list(ext["inputs"])
         meta = {"origin": ext["origin"], "bcn_usage": ext["bcn_usage"]}
         name = name_or_path
     else:
-        path = (name_or_path if os.path.sep in name_or_path
-                else os.path.join(NETWORKS_DIR, f"{name_or_path}.txt"))
+        path = local_path
         name = os.path.splitext(os.path.basename(path))[0]
     lines: List[str] = []
     with open(path) as fh:
@@ -231,20 +237,39 @@ def decoy_cost(base: Callable[[int, int], object],
 # STG assembly (the only seam to methods.py)
 # ---------------------------------------------------------------------------
 
+def fixed_target_cu(
+    spec: NetworkSpec, xe: int, ue: int,
+    base_inputs: Optional[Sequence[int]] = None,
+) -> Callable[[int], Tuple[int, ...]]:
+    """Admissible input map enforcing C_u(x_e) = {u_e} (Sec. 2.1 of the paper)."""
+    allowed = tuple(base_inputs) if base_inputs is not None else tuple(spec.inputs())
+    return lambda x, _xe=xe, _ue=(ue,), _a=allowed: _ue if x == _xe else _a
+
+
 def make_stg(spec: NetworkSpec, cost: Callable[[int, int], object],
              ctx: NumericContext,
              Cu: Optional[Callable[[int], Iterable[int]]] = None,
-             states: Optional[Iterable[int]] = None) -> STG:
+             states: Optional[Iterable[int]] = None,
+             xe: Optional[int] = None,
+             ue: Optional[int] = None) -> STG:
     """Weighted STG over `states` (default: all N) with admissible inputs.
 
-    Cu defaults to the spec's valid_inputs (input constraints of the model);
-    `states` allows building only on a reverse-reachable subset for large N
-    (plan §7.4 first fallback)."""
+    Cu defaults to the spec's valid_inputs (input constraints of the model).
+    When both `xe` and `ue` are supplied, enforces C_u(x_e) = {u_e} so that
+    the target equilibrium has only its cost-free self-loop (Sec. 2.1)."""
     if Cu is None:
-        allowed = spec.inputs()
-        Cu = lambda _x, _a=tuple(allowed): _a
+        allowed = tuple(spec.inputs())
+        base_cu: Callable[[int], Iterable[int]] = lambda _x, _a=allowed: _a
+    else:
+        base_cu = Cu
+    if xe is not None and ue is not None:
+        eff_cu: Callable[[int], Iterable[int]] = (
+            lambda x, _xe=xe, _ue=(ue,), _b=base_cu: _ue if x == _xe else _b(x)
+        )
+    else:
+        eff_cu = base_cu
     return build_stg(
         spec.next_state, cost,
         states if states is not None else range(1, spec.N + 1),
-        range(1, spec.M + 1), ctx, Cu=Cu,
+        range(1, spec.M + 1), ctx, Cu=eff_cu,
     )

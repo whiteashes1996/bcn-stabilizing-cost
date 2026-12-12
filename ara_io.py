@@ -5,8 +5,10 @@ import os
 from collections import deque
 from typing import Callable, Dict, List, Set, Tuple
 
-WORKSPACE_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-ARA_PATH = os.path.join(
+HERE = os.path.dirname(os.path.abspath(__file__))
+NETWORKS_DIR = os.path.join(HERE, "networks")
+WORKSPACE_ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+_EXT_ARA = os.path.join(
     WORKSPACE_ROOT,
     "literature",
     "04_optimal_cost_stabilization",
@@ -15,7 +17,7 @@ ARA_PATH = os.path.join(
     "networks",
     "ara_operon.txt",
 )
-LAMBDA_SWITCH_PATH = os.path.join(
+_EXT_LAMBDA = os.path.join(
     WORKSPACE_ROOT,
     "literature",
     "04_optimal_cost_stabilization",
@@ -24,16 +26,32 @@ LAMBDA_SWITCH_PATH = os.path.join(
     "networks",
     "lambda_switch.txt",
 )
+ARA_PATH = (
+    os.path.join(NETWORKS_DIR, "ara_operon.txt")
+    if os.path.isfile(os.path.join(NETWORKS_DIR, "ara_operon.txt"))
+    else _EXT_ARA
+)
+LAMBDA_SWITCH_PATH = (
+    os.path.join(NETWORKS_DIR, "lambda_switch.txt")
+    if os.path.isfile(os.path.join(NETWORKS_DIR, "lambda_switch.txt"))
+    else _EXT_LAMBDA
+)
 
 
 def read_network(path: str | None = None) -> Tuple[int, int, int, int, List[int]]:
     path = path or ARA_PATH
-    with open(path) as f:
-        n = int(f.readline().strip())
-        m = int(f.readline().strip())
-        nums = f.readline().strip().split()
-        L = [int(x) for x in nums]
+    lines: List[str] = []
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            lines.append(s)
+    n = int(lines[0])
+    m = int(lines[1])
+    nums = " ".join(lines[2:]).split()
     N, M = 2**n, 2**m
+    L = [int(x) for x in nums[: M * N]]
     assert len(L) == M * N, (len(L), M * N)
     return n, m, N, M, L
 

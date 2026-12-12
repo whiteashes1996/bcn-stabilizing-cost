@@ -208,48 +208,81 @@ def dfs_component(S: Set[int], internal, e, lam: float) -> Dict[int, float]:
 # Module A: survey rows
 # ---------------------------------------------------------------------------
 
-def _mk_row_config() -> List[dict]:
-    """The 6 + 2 survey rows (plan §2.1, §2.4)."""
-    ap = BD.load_network("apoptosis")
-    lam_sw = BD.load_network("lambda_switch")
-    ara = BD.load_network("ara_operon")
-    mcc = BD.load_network("mammalian_cc")
-    lac = BD.load_network("lac_operon")
-    tlgl = BD.load_network("t_lgl")
+def _mk_row_config(keys: Optional[Sequence[str]] = None) -> List[dict]:
+    """The 6 + 2 survey rows (plan §2.1, §2.4). Loads models on demand when
+    `keys` is given so callers do not trigger unnecessary file reads."""
+    want = set(keys) if keys is not None else {
+        "apoptosis", "lambda_switch", "ara_operon", "mammalian_cc",
+        "lac_operon", "t_lgl", "ara_restricted", "lac_restricted",
+    }
+    specs: Dict[str, BD.NetworkSpec] = {}
 
-    # NOTE (finding, plan §7.3): the cell-death fixpoint (0,1,1) of the
-    # apoptosis model is reverse-reachable only from itself -- TNF alone
-    # cannot force death in this model -- so the survey row targets the
-    # survival homeostasis state instead (all off, TNF off).
-    xe_apop = BD.state_index(ap, (0, 0, 0))            # survival, no stimulus
-    xe_mcc = BD.state_index(mcc, (1, 0, 0, 0, 1, 0, 1, 0, 0))  # G0
-    xe_lac = BD.state_index(lac, (0, 0, 0, 0, 1, 1, 0, 0, 0, 0))  # OFF @ Ge=1
-    rows = [
-        dict(key="apoptosis", spec=ap, xe=xe_apop, ue=BD.input_index(ap, (0,)),
-             Cu=None, why="survival homeostasis (all off), TNF off"),
-        dict(key="lambda_switch", spec=lam_sw, xe=24, ue=2,
-             Cu=None, why="lysogeny (cI on), unfavorable env u=0"),
-        dict(key="ara_operon", spec=ara, xe=512, ue=11,
-             Cu=None, why="operon fully off, (Ae,Aem,Ara-,Ge)=(0,1,0,1)"),
-        dict(key="mammalian_cc", spec=mcc, xe=xe_mcc, ue=2,
-             Cu=None, why="quiescence G0 (Rb,p27,Cdh1 on), CycD=0"),
-        dict(key="lac_operon", spec=lac, xe=xe_lac, ue=BD.input_index(lac, (1, 0, 0)),
-             Cu=None, why="operon OFF under glucose (catabolite repression)"),
-        dict(key="t_lgl", spec=tlgl, xe=65535, ue=BD.input_index(tlgl, (1, 0, 1)),
-             Cu=None, why="apoptosis of the leukemic clone, no drug"),
-        dict(key="ara_restricted", spec=ara, xe=512, ue=11,
-             Cu=(2, 11), why="ara with C_u = {delta_16^2, delta_16^11}"),
-        dict(key="lac_restricted", spec=lac, xe=xe_lac, ue=BD.input_index(lac, (1, 0, 0)),
-             Cu=(BD.input_index(lac, (1, 0, 0)), BD.input_index(lac, (0, 0, 0))),
-             why="lac with glucose switching only (lactose held low)"),
-    ]
+    def get(name: str) -> BD.NetworkSpec:
+        if name not in specs:
+            specs[name] = BD.load_network(name)
+        return specs[name]
+
+    rows: List[dict] = []
+    if "apoptosis" in want:
+        ap = get("apoptosis")
+        xe_apop = BD.state_index(ap, (0, 0, 0))  # survival, no stimulus
+        rows.append(dict(
+            key="apoptosis", spec=ap, xe=xe_apop, ue=BD.input_index(ap, (0,)),
+            Cu=None, why="survival homeostasis (all off), TNF off",
+        ))
+    if "lambda_switch" in want:
+        lam_sw = get("lambda_switch")
+        rows.append(dict(
+            key="lambda_switch", spec=lam_sw, xe=24, ue=2,
+            Cu=None, why="lysogeny (cI on), unfavorable env u=0",
+        ))
+    if "ara_operon" in want:
+        ara = get("ara_operon")
+        rows.append(dict(
+            key="ara_operon", spec=ara, xe=512, ue=11,
+            Cu=None, why="operon fully off, (Ae,Aem,Ara-,Ge)=(0,1,0,1)",
+        ))
+    if "mammalian_cc" in want:
+        mcc = get("mammalian_cc")
+        xe_mcc = BD.state_index(mcc, (1, 0, 0, 0, 1, 0, 1, 0, 0))  # G0
+        rows.append(dict(
+            key="mammalian_cc", spec=mcc, xe=xe_mcc, ue=2,
+            Cu=None, why="quiescence G0 (Rb,p27,Cdh1 on), CycD=0",
+        ))
+    if "lac_operon" in want:
+        lac = get("lac_operon")
+        xe_lac = BD.state_index(lac, (0, 0, 0, 0, 1, 1, 0, 0, 0, 0))  # OFF @ Ge=1
+        rows.append(dict(
+            key="lac_operon", spec=lac, xe=xe_lac, ue=BD.input_index(lac, (1, 0, 0)),
+            Cu=None, why="operon OFF under glucose (catabolite repression)",
+        ))
+    if "t_lgl" in want:
+        tlgl = get("t_lgl")
+        rows.append(dict(
+            key="t_lgl", spec=tlgl, xe=65535, ue=BD.input_index(tlgl, (1, 0, 1)),
+            Cu=None, why="apoptosis of the leukemic clone, no drug",
+        ))
+    if "ara_restricted" in want:
+        ara = get("ara_operon")
+        rows.append(dict(
+            key="ara_restricted", spec=ara, xe=512, ue=11,
+            Cu=(2, 11), why="ara with C_u(x) = {delta_16^2, delta_16^11} for x != x_e",
+        ))
+    if "lac_restricted" in want:
+        lac = get("lac_operon")
+        xe_lac = BD.state_index(lac, (0, 0, 0, 0, 1, 1, 0, 0, 0, 0))
+        rows.append(dict(
+            key="lac_restricted", spec=lac, xe=xe_lac, ue=BD.input_index(lac, (1, 0, 0)),
+            Cu=(BD.input_index(lac, (1, 0, 0)), BD.input_index(lac, (0, 0, 0))),
+            why="lac with glucose switching only (lactose held low)",
+        ))
     return rows
 
 
 def survey_row(cfg: dict, ctx: MM.NumericContext, lam: float = LAM) -> dict:
     spec, xe, ue = cfg["spec"], cfg["xe"], cfg["ue"]
     Cu_t = cfg["Cu"]
-    Cu = (lambda _x, _a=Cu_t: _a) if Cu_t else None
+    Cu = BD.fixed_target_cu(spec, xe, ue, Cu_t)
     M_eff = len(Cu_t) if Cu_t else len(spec.inputs())
     Vs, D = BD.reach_depth(spec, xe, Cu=Cu)
     g = BD.hamming_cost(spec, xe, ue)

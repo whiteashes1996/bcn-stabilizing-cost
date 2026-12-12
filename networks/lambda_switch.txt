@@ -1,0 +1,10 @@
+# name: lambda_switch
+# origin: Thieffry & Thomas 1995 (thieffry1995dynamical)
+# bcn_usage: Laschov & Margaliot 2013 SICON (margaliot2013siam2869); Zhu et al. 2018 SICON Ex. 2
+# nodes: N cI cII cIII cro
+# inputs: u
+# generated_by: gen_networks.LAMBDA_RULES (bit convention: ara_io.inverse_map)
+# sha256_L: 2eb5a1f7cdbb3fa6bbfe6bda6db1f6769f4bbeb0b6a22cd5ddaaa71b2546d107
+5
+1
+32 24 32 24 32 24 32 24 26 2 26 2 25 9 25 9 32 24 32 24 32 24 32 24 28 4 32 8 27 11 31 15 32 24 32 24 32 24 32 24 32 8 32 8 31 15 31 15 32 24 32 24 32 24 32 24 32 8 32 8 31 15 31 15
