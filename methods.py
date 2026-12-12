@@ -147,6 +147,16 @@ class NumericContext:
     def as_float(self, v) -> float:
         return INF if self.is_inf(v) else float(v)
 
+    def rel_diff(self, a, b) -> float:
+        """Normalized residual |a - b| / max(1, |a|, |b|) as float."""
+        ia, ib = self.is_inf(a), self.is_inf(b)
+        if ia and ib:
+            return 0.0
+        if ia or ib:
+            return INF
+        fa, fb = self.as_float(a), self.as_float(b)
+        return abs(fa - fb) / max(1.0, abs(fa), abs(fb))
+
 
 def exact() -> NumericContext:
     """Fraction arithmetic, eps = 0, exact comparisons (exp14 semantics)."""
@@ -193,6 +203,21 @@ class STG:
             if x in R and y in R:
                 H.add_arc(x, u, y, g)
         return H
+
+
+def prune_nontarget_self_loops(G: STG, xe: State) -> STG:
+    """Drop non-target self-loops (x != xe, f(x, u) == x).
+
+    A deterministic proper static feedback can never select a non-target
+    self-loop, so pruning them preserves V_s, F_p, J_lambda*, and joint
+    optimality while eliminating self-loop-induced beneficial cycles.
+    """
+    H = STG(ctx_name=G.ctx_name, states=set(G.states))
+    for x, u, y, g in G.arcs:
+        if x != xe and y == x:
+            continue
+        H.add_arc(x, u, y, g)
+    return H
 
 
 def build_stg(
@@ -336,17 +361,16 @@ def condense(G: STG, R: Set[State], xe: State) -> Condensation:
     return Condensation(components, comp_of, dag_edges, reverse_topo, comp_of[xe])
 
 
-def fold_component(
+def fold_component_with_exits(
     G: STG, S: Set[State], J_known: Dict[State, Num], lam: Num, ctx: NumericContext
-) -> Tuple[Internal, ExitW]:
-    """Step 3 / eq. exit-value: internal arcs of S plus exit weights
-    e(x) = min over arcs leaving S of g(x,u) + lam * J(f(x,u)); +inf if none.
-    Downstream values must already be in J_known (reverse topological order).
-    Comparison via ctx.lt; O(M|S|)."""
+) -> Tuple[Internal, ExitW, Dict[State, Tuple[Input, State]]]:
+    """Step 3 / eq. exit-value: internal arcs of S, exit weights e(x), and a
+    deterministic realizing concrete exit (u, y) for each x with finite e(x)."""
     internal: Internal = defaultdict(list)
     e: ExitW = {x: INF for x in S}
-    for x in S:
-        for u, y, w in G.out.get(x, []):
+    exit_witness: Dict[State, Tuple[Input, State]] = {}
+    for x in sorted(S):
+        for u, y, w in sorted(G.out.get(x, []), key=lambda t: t[0]):
             if y in S:
                 internal[x].append((u, y, w))
             else:
@@ -356,7 +380,19 @@ def fold_component(
                 cand = w + lam * jy
                 if ctx.lt(cand, e[x]):
                     e[x] = cand
-    return dict(internal), e
+                    exit_witness[x] = (u, y)
+    return dict(internal), e, exit_witness
+
+
+def fold_component(
+    G: STG, S: Set[State], J_known: Dict[State, Num], lam: Num, ctx: NumericContext
+) -> Tuple[Internal, ExitW]:
+    """Step 3 / eq. exit-value: internal arcs of S plus exit weights
+    e(x) = min over arcs leaving S of g(x,u) + lam * J(f(x,u)); +inf if none.
+    Downstream values must already be in J_known (reverse topological order).
+    Comparison via ctx.lt; O(M|S|)."""
+    internal, e, _wit = fold_component_with_exits(G, S, J_known, lam, ctx)
+    return internal, e
 
 
 def fold_terminal(
@@ -614,29 +650,31 @@ class DetectResult:
     trapped: Set[State]
     V: Dict[State, Num]             # V_lambda* on the folded component
     in_tree: Dict[State, Action]    # proper in-tree on S \\ trapped
-    tight_margin: Optional[float]   # min gap non-tight vs best; None if no gap
+    tight_margin: Optional[float]   # min rejected normalized residual (compat alias)
+    max_accepted_rel: float = 0.0
+    min_rejected_rel: Optional[float] = None
+    bellman_rel_resid: float = 0.0
+    needs_exact_recheck: bool = False
 
 
 def detect_via_pi(
     S: Set[State], internal: Internal, e: ExitW, lam: Num, ctx: NumericContext
 ) -> DetectResult:
-    """Beneficial-cycle detector via Proposition gap-W(b): compute the exact
-    fixed point V_lambda* by policy iteration, keep EVERY ctx-tight Bellman
-    minimizer (the existential quantifier of the proposition), and test by
-    backward BFS whether some state reaches omega through tight arcs only.
-    trapped != {} iff S carries a beneficial cycle; otherwise V is already
-    J_lambda* on S and in_tree an optimal proper feedback (Lemma detect).
+    """Beneficial-cycle detector via Proposition gap-W(b): compute V_lambda*
+    by policy iteration, keep EVERY ctx-tight Bellman minimizer, and test by
+    backward BFS whether every state reaches omega through tight arcs only.
 
-    Primary detector under floating(): it compares argmin STRUCTURE, whose
-    gaps are data-sized, instead of lambda^|S|-sized sweep residuals.
-    tight_margin reports the smallest gap separating a rejected action from
-    the minimum; margins near eps flag an ill-conditioned instance that
-    should be re-run under exact() (plan section 3.4).
-    (core_solver counterpart: detect_with_in_tree.)"""
+    Diagnostics (Remark 4.5): records normalized residuals
+    |a - b| / max(1, |a|, |b|) on BOTH accepted arcs (max_accepted_rel) and
+    rejected arcs (min_rejected_rel), together with the Bellman residual
+    bellman_rel_resid, setting needs_exact_recheck when any accepted arc is
+    suspiciously non-zero or any rejected arc sits close to the tolerance."""
     V, _pol, _steps = _policy_iteration(S, internal, e, lam, ctx)
     acts: Dict[State, List[Action]] = {}
-    margin: Optional[float] = None
-    for x in S:
+    min_rej_rel: Optional[float] = None
+    max_acc_rel: float = 0.0
+    bellman_rel: float = 0.0
+    for x in sorted(S):
         vals: List[Tuple[Num, Action]] = []
         ex = e.get(x, INF)
         if not ctx.is_inf(ex):
@@ -650,16 +688,38 @@ def detect_via_pi(
             acts[x] = []
             continue
         best = min(v for v, _a in vals)
-        tight = [a for v, a in vals if ctx.close(v, best)]
-        for v, _a in vals:
-            if not ctx.close(v, best):
-                gap = ctx.as_float(v) - ctx.as_float(best)
-                if margin is None or gap < margin:
-                    margin = gap
+        vx = V.get(x, INF)
+        br = ctx.rel_diff(vx, best)
+        if br > bellman_rel:
+            bellman_rel = br
+        tight: List[Action] = []
+        for v, a in vals:
+            rd = ctx.rel_diff(v, best)
+            if ctx.close(v, best):
+                tight.append(a)
+                if rd > max_acc_rel:
+                    max_acc_rel = rd
+            else:
+                if min_rej_rel is None or rd < min_rej_rel:
+                    min_rej_rel = rd
         acts[x] = tight
     good, tree = _tight_backward_bfs(S, acts)
     trapped = set(S) - good
-    return DetectResult(bool(trapped), trapped, V, tree, margin)
+    recheck = False
+    if ctx.eps > 0:
+        if max_acc_rel > 1e-12:
+            recheck = True
+        if min_rej_rel is not None and min_rej_rel < 100.0 * ctx.eps:
+            recheck = True
+        if bellman_rel > ctx.eps:
+            recheck = True
+    return DetectResult(
+        bool(trapped), trapped, V, tree, min_rej_rel,
+        max_accepted_rel=max_acc_rel,
+        min_rejected_rel=min_rej_rel,
+        bellman_rel_resid=bellman_rel,
+        needs_exact_recheck=recheck,
+    )
 
 
 @dataclass
@@ -667,6 +727,7 @@ class CoreResult:
     J: Dict[State, Num]
     first_arc: Dict[State, Action]
     evals: int
+    paths: Dict[State, List[Tuple[State, Action]]] = field(default_factory=dict)
 
 
 def solve_core(
@@ -731,7 +792,24 @@ def solve_core(
     full = size - 1
     J = {v: H[full][i] for i, v in enumerate(S_list)}
     first_arc = {v: CH[full][i] or ("exit", v) for i, v in enumerate(S_list)}
-    return CoreResult(J, first_arc, evals)
+    # Extract full minimizing simple path from each entry state before releasing CH.
+    paths: Dict[State, List[Tuple[State, Action]]] = {}
+    for i, v in enumerate(S_list):
+        if ctx.is_inf(H[full][i]):
+            continue
+        mask = full
+        cur_i = i
+        p: List[Tuple[State, Action]] = []
+        while True:
+            cur_v = S_list[cur_i]
+            ch = CH[mask][cur_i] or ("exit", cur_v)
+            p.append((cur_v, ch))
+            if ch[0] == "exit":
+                break
+            mask ^= 1 << cur_i
+            cur_i = idx[ch[2]]
+        paths[v] = p
+    return CoreResult(J, first_arc, evals, paths)
 
 
 def _selection_trapped(
@@ -781,6 +859,221 @@ def _proper_in_tree(
     return tree
 
 
+@dataclass
+class ComponentRecoverInfo:
+    joint: bool
+    s_star: Num
+    h_star: int
+    tree: Dict[State, Action]
+    g0_reach: int
+    g0_max_accepted_rel: float = 0.0
+    g0_min_rejected_rel: Optional[float] = None
+    g0_needs_exact_recheck: bool = False
+
+
+def _bfs_in_tree_dist(
+    S: Set[State],
+    exits: Sequence[State],
+    pred: Dict[State, List[Tuple[State, Action]]],
+) -> Tuple[Set[State], Dict[State, Action], Dict[State, int]]:
+    """Deterministic backward BFS from omega returning (reached, tree, hop_dist)."""
+    good: Set[State] = set()
+    tree: Dict[State, Action] = {}
+    dist: Dict[State, int] = {}
+    dq: deque = deque()
+    for x in sorted(exits):
+        if x not in good and x in S:
+            good.add(x)
+            tree[x] = ("exit", x)
+            dist[x] = 1
+            dq.append(x)
+    while dq:
+        y = dq.popleft()
+        for x, a in pred.get(y, ()):
+            if x not in good and x in S:
+                good.add(x)
+                tree[x] = a
+                dist[x] = dist[y] + 1
+                dq.append(x)
+    return good, tree, dist
+
+
+def recover_component_alg42(
+    S: Set[State],
+    internal: Internal,
+    e: ExitW,
+    J: Dict[State, Num],
+    lam: Num,
+    ctx: NumericContext,
+) -> ComponentRecoverInfo:
+    """Algorithm 4.2 on a single folded component S u {omega}.
+
+    1. Build G_0(S) from local excesses (Definition 4.10) and run backward BFS.
+    2. If every x in S reaches omega in G_0(S), return that in-tree (s*=0).
+    3. Otherwise drop self-loops and keep one min-excess arc per (x, y) to form
+       the deduplicated digraph G~_S, binary-search for the minimum threshold
+       s*(S) >= 0 making omega reachable from all of S, and return a backward
+       BFS in-tree at s*(S) with its hop depth h*(S).
+    """
+    zero = ctx.num(0)
+    g0_exits: List[State] = []
+    g0_pred: Dict[State, List[Tuple[State, Action]]] = defaultdict(list)
+    g0_max_acc = 0.0
+    g0_min_rej: Optional[float] = None
+
+    # Deduplicated simple digraph G~_S: key (x, y_or_None) -> (eps, u_order, action)
+    dedup: Dict[Tuple[State, Optional[State]], Tuple[Num, int, Action]] = {}
+
+    for x in sorted(S):
+        jx = J.get(x, INF)
+        ex = e.get(x, INF)
+        if not ctx.is_inf(ex) and not ctx.is_inf(jx):
+            eps_ex = ex - jx
+            rd = ctx.rel_diff(ex, jx)
+            if ctx.close(ex, jx):
+                g0_exits.append(x)
+                if rd > g0_max_acc:
+                    g0_max_acc = rd
+            else:
+                if g0_min_rej is None or rd < g0_min_rej:
+                    g0_min_rej = rd
+            dedup[(x, None)] = (eps_ex, -1, ("exit", x))
+
+        for u, y, w in sorted(internal.get(x, []), key=lambda t: t[0]):
+            jy = J.get(y, INF)
+            if ctx.is_inf(jy) or ctx.is_inf(jx):
+                continue
+            lhs = w + lam * jy
+            eps_a = lhs - jx
+            rd = ctx.rel_diff(lhs, jx)
+            act: Action = ("internal", u, y)
+            if ctx.close(lhs, jx):
+                g0_pred[y].append((x, act))
+                if rd > g0_max_acc:
+                    g0_max_acc = rd
+            else:
+                if g0_min_rej is None or rd < g0_min_rej:
+                    g0_min_rej = rd
+            if y != x:
+                key = (x, y)
+                prev = dedup.get(key)
+                if prev is None or ctx.lt(eps_a, prev[0]):
+                    dedup[key] = (eps_a, u, act)
+
+    g0_recheck = False
+    if ctx.eps > 0:
+        if g0_max_acc > 1e-12:
+            g0_recheck = True
+        if g0_min_rej is not None and g0_min_rej < 100.0 * ctx.eps:
+            g0_recheck = True
+
+    # Deterministic predecessor order for G_0(S)
+    for y in g0_pred:
+        g0_pred[y].sort(key=lambda t: (t[0], t[1][1] if t[1][0] == "internal" else -1))
+
+    good0, tree0, dist0 = _bfs_in_tree_dist(S, g0_exits, g0_pred)
+    if good0 == S:
+        h0 = max(dist0.values()) if dist0 else 0
+        return ComponentRecoverInfo(
+            joint=True, s_star=zero, h_star=h0, tree=tree0,
+            g0_reach=len(good0),
+            g0_max_accepted_rel=g0_max_acc,
+            g0_min_rejected_rel=g0_min_rej,
+            g0_needs_exact_recheck=g0_recheck,
+        )
+
+    # Failure branch: binary search over distinct non-negative thresholds on G~_S
+    cands_set = {zero}
+    for eps_a, _u, _act in dedup.values():
+        if ctx.lt(zero, eps_a):
+            cands_set.add(eps_a)
+    cands = sorted(cands_set)
+
+    def probe(thresh: Num):
+        exits_t: List[State] = []
+        pred_t: Dict[State, List[Tuple[State, Action]]] = defaultdict(list)
+        for (x, y), (eps_a, _u, act) in dedup.items():
+            if not ctx.lt(thresh, eps_a):
+                if y is None:
+                    exits_t.append(x)
+                else:
+                    pred_t[y].append((x, act))
+        for y in pred_t:
+            pred_t[y].sort(key=lambda t: (t[0], t[1][1] if t[1][0] == "internal" else -1))
+        return _bfs_in_tree_dist(S, exits_t, pred_t)
+
+    lo, hi = 0, len(cands) - 1
+    best_tree: Dict[State, Action] = {}
+    best_dist: Dict[State, int] = {}
+    while lo < hi:
+        mid = (lo + hi) // 2
+        g_m, _t_m, _d_m = probe(cands[mid])
+        if g_m == S:
+            hi = mid
+        else:
+            lo = mid + 1
+    s_star = cands[lo]
+    g_s, best_tree, best_dist = probe(s_star)
+    assert g_s == S, "Folded component failed to reach omega at max threshold"
+    h_star = max(best_dist.values()) if best_dist else 0
+    return ComponentRecoverInfo(
+        joint=False, s_star=s_star, h_star=h_star, tree=best_tree,
+        g0_reach=len(good0),
+        g0_max_accepted_rel=g0_max_acc,
+        g0_min_rejected_rel=g0_min_rej,
+        g0_needs_exact_recheck=g0_recheck,
+    )
+
+
+def evaluate_policy_excess(
+    G: STG,
+    mu: Dict[State, Tuple[Input, State]],
+    J: Dict[State, Num],
+    Vs: Set[State],
+    xe: State,
+    lam: Num,
+    ctx: NumericContext,
+) -> Tuple[Num, int, Dict[State, Num]]:
+    """Evaluate closed-loop cost V^mu(x) - J*(x) and max steps L in O(|V_s|).
+
+    Returns (max_excess, max_steps_L, per_state_excess).
+    """
+    cost_map: Dict[Tuple[State, Input], Num] = {}
+    for x, u, _y, w in G.arcs:
+        key = (x, u)
+        if key not in cost_map or ctx.lt(w, cost_map[key]):
+            cost_map[key] = w
+    val: Dict[State, Num] = {xe: ctx.num(0)}
+    steps: Dict[State, int] = {xe: 0}
+    for x0 in Vs:
+        if x0 in val:
+            continue
+        path: List[State] = []
+        seen: Set[State] = set()
+        cur = x0
+        while cur not in val:
+            if cur in seen or cur not in mu:
+                return INF, -1, {}
+            seen.add(cur)
+            path.append(cur)
+            cur = mu[cur][1]
+        for x in reversed(path):
+            u, y = mu[x]
+            val[x] = cost_map[(x, u)] + lam * val[y]
+            steps[x] = 1 + steps[y]
+    excess: Dict[State, Num] = {}
+    worst = ctx.num(0)
+    max_L = 0
+    for x in Vs:
+        diff = val[x] - J[x]
+        excess[x] = diff
+        if ctx.lt(worst, diff):
+            worst = diff
+        if steps[x] > max_L:
+            max_L = steps[x]
+    return worst, max_L, excess
+
+
 def recover(
     G: STG,
     cond: Condensation,
@@ -791,67 +1084,47 @@ def recover(
     ctx: NumericContext,
     xe: State,
     ue: Optional[Input] = None,
-) -> Dict[State, Tuple[Input, State]]:
-    """Algorithm recover: one feedback proper on V_s from the value table.
+    return_info: bool = False,
+):
+    """Algorithm 4.2 (recover): one proper feedback K_0 on V_s from J_lambda*.
 
-    Components without a beneficial cycle: keep every J-tight action
-    (Definition tight, decided by ctx.close) and take a backward-BFS in-tree
-    to omega (Lemma recover-tree) -- optimal and proper.  Components with
-    one: read SolveCore's first arcs; if they close a cycle, fall back on a
-    proper in-tree (Proposition no-joint).  Component actions are then mapped
-    to concrete (u, y) arcs, exits resolved to the ctx-cheapest arc leaving
-    the component.  J must be complete on V_s (folding here reproduces the
-    master-time exit weights because exits only point downstream).
-    O(M |V_s|) plus the per-component folds."""
+    On every component S != {xe}, tests reachability to omega in G_0(S); if it
+    passes, returns a zero-excess in-tree, and otherwise finds the minimum
+    threshold s*(S) >= 0 on the deduplicated simple digraph G~_S and returns a
+    backward BFS in-tree of G_eps(s*(S)).  Exits are resolved to deterministic
+    min-input actions attaining e(x).
+    """
     _check_ctx(G, ctx)
     mu: Dict[State, Tuple[Input, State]] = {}
     if ue is not None:
         mu[xe] = (ue, xe)
+    info_by_cid: Dict[int, ComponentRecoverInfo] = {}
     for cid, S0 in enumerate(cond.components):
         S = set(S0)
         if xe in S:
             if len(S) == 1:
                 continue
             S, internal, e = fold_terminal(G, S, xe, lam, ctx)
+            exit_wit: Dict[State, Tuple[Input, State]] = {}
+            for x in sorted(S):
+                best_w, best_u = INF, None
+                for u, y, w in sorted(G.out.get(x, []), key=lambda t: t[0]):
+                    if y == xe and ctx.lt(w, best_w):
+                        best_w, best_u = w, u
+                if best_u is not None:
+                    exit_wit[x] = (best_u, xe)
         else:
-            internal, e = fold_component(G, S, J, lam, ctx)
-        if not has_cycle.get(cid, False):
-            acts: Dict[State, List[Action]] = {}
-            for x in S:
-                tight: List[Action] = []
-                if ctx.close(e.get(x, INF), J.get(x, INF)):
-                    tight.append(("exit", x))
-                for u, y, w in internal.get(x, []):
-                    jy = J.get(y, INF)
-                    if ctx.is_inf(jy):
-                        continue
-                    if ctx.close(w + lam * jy, J.get(x, INF)):
-                        tight.append(("internal", u, y))
-                acts[x] = tight
-            _good, comp_pol = _tight_backward_bfs(S, acts)
-        else:
-            comp_pol = dict(first_arcs.get(cid, {}))
-            if _selection_trapped(S, comp_pol):
-                comp_pol = _proper_in_tree(S, internal, e, lam, ctx)
-        for x, a in comp_pol.items():
+            internal, e, exit_wit = fold_component_with_exits(G, S, J, lam, ctx)
+        info = recover_component_alg42(S, internal, e, J, lam, ctx)
+        info_by_cid[cid] = info
+        for x, a in info.tree.items():
             if a[0] == "exit":
-                # Resolve the folded exit to the ctx-cheapest concrete arc
-                # leaving the component (for the terminal component, arcs
-                # into xe: y == xe is not in S and J(xe) = 0).
-                bx, bu, by = INF, None, None
-                for u, y, w in G.out.get(x, []):
-                    if y in S:
-                        continue
-                    jy = J.get(y, INF)
-                    if ctx.is_inf(jy):
-                        continue
-                    val = w + lam * jy
-                    if ctx.lt(val, bx):
-                        bx, bu, by = val, u, y
-                if bu is not None:
-                    mu[x] = (bu, by)
+                if x in exit_wit:
+                    mu[x] = exit_wit[x]
             else:
                 mu[x] = (a[1], a[2])
+    if return_info:
+        return mu, info_by_cid
     return mu
 
 
@@ -865,7 +1138,20 @@ class ComponentRecord:
     strict_sweeps: int
     sweep_verdict: bool             # solve_easy's verdict (audit under float)
     disagreement: bool
-    tight_margin: Optional[float]   # float context only; None under exact
+    tight_margin: Optional[float]   # min rejected normalized residual (float)
+    cid: int = -1
+    max_accepted_rel: float = 0.0
+    bellman_rel_resid: float = 0.0
+    needs_exact_recheck: bool = False
+    joint: bool = True
+    s_star: Num = 0
+    h_star: int = 0
+    g0_reach: int = 0
+    g0_max_accepted_rel: float = 0.0
+    g0_min_rejected_rel: Optional[float] = None
+    tree: Dict[State, Action] = field(default_factory=dict)
+    exit_witness: Dict[State, Tuple[Input, State]] = field(default_factory=dict)
+    core_paths: Dict[State, List[Tuple[State, Action]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -875,71 +1161,239 @@ class MasterResult:
     Vs: Set[State]
     records: List[ComponentRecord]
     detect_disagreements: int
+    cond: Optional[Condensation] = None
+    joint_optimal: bool = True
+    sigma: Num = 0
+    exc_actual: Num = 0
+    max_steps: int = 0
+    bound_chain: Num = 0
+    bound_geom: Num = 0
+
+
+@dataclass
+class SourceRecoverResult:
+    x0: State
+    mu: Dict[State, Tuple[Input, State]]
+    path: List[Tuple[State, Input, State]]
+    cost: Num
+
+
+def recover_for_source(
+    G: STG,
+    master: MasterResult,
+    x0: State,
+    xe: State,
+    lam_in,
+    ctx: NumericContext,
+    ue: Optional[Input] = None,
+) -> SourceRecoverResult:
+    """Problem 2.3 single-source recovery: return a globally proper feedback
+    K_{x0} in F_p attaining J_lambda*(x0) by stitching minimizing simple paths
+    across the condensation DAG and overlaying them on master.mu (K_0 in F_p)."""
+    _check_ctx(G, ctx)
+    assert x0 in master.Vs, f"x0={x0} is not stabilizable"
+    lam = ctx.lam(lam_in)
+    mu = dict(master.mu)
+    if ue is not None:
+        mu[xe] = (ue, xe)
+    if x0 == xe:
+        return SourceRecoverResult(x0=x0, mu=mu, path=[], cost=ctx.num(0))
+
+    assert master.cond is not None, "MasterResult missing condensation metadata"
+    cond = master.cond
+    rec_by_cid = {r.cid: r for r in master.records}
+    cost_lookup: Dict[Tuple[State, Input], Num] = {}
+    for x, u, _y, w in G.arcs:
+        key = (x, u)
+        if key not in cost_lookup or ctx.lt(w, cost_lookup[key]):
+            cost_lookup[key] = w
+
+    path: List[Tuple[State, Input, State]] = []
+    visited: Set[State] = set()
+    cur = x0
+    while cur != xe:
+        assert cur not in visited, f"Cycle while recovering source path at {cur}"
+        cid = cond.comp_of[cur]
+        rec = rec_by_cid[cid]
+        if rec.has_cycle:
+            local = rec.core_paths[cur]
+            for v, act in local:
+                assert v not in visited, f"Repeated vertex {v} inside hard core"
+                visited.add(v)
+                if act[0] == "exit":
+                    u_ex, b_next = rec.exit_witness[v]
+                    mu[v] = (u_ex, b_next)
+                    path.append((v, u_ex, b_next))
+                    cur = b_next
+                else:
+                    _tag, u_in, y_in = act
+                    mu[v] = (u_in, y_in)
+                    path.append((v, u_in, y_in))
+        else:
+            v = cur
+            while True:
+                assert v not in visited, f"Repeated vertex {v} in benign tree"
+                visited.add(v)
+                act = rec.tree[v]
+                if act[0] == "exit":
+                    u_ex, b_next = rec.exit_witness[v]
+                    mu[v] = (u_ex, b_next)
+                    path.append((v, u_ex, b_next))
+                    cur = b_next
+                    break
+                _tag, u_in, y_in = act
+                mu[v] = (u_in, y_in)
+                path.append((v, u_in, y_in))
+                v = y_in
+
+    tot = ctx.num(0)
+    disc = ctx.num(1)
+    for x, u, _y in path:
+        tot = tot + disc * cost_lookup[(x, u)]
+        disc = disc * lam
+    return SourceRecoverResult(x0=x0, mu=mu, path=path, cost=tot)
 
 
 def run_master(
     G: STG, xe: State, lam_in, ctx: NumericContext, ue: Optional[Input] = None
 ) -> MasterResult:
-    """Algorithm master end to end: restriction, condensation, per-component
-    folding + detection + solve, then Algorithm recover.
-
-    Detection: exact() acts on the sweep verdict of solve_easy (Lemma lc-cap,
-    theorem-backed); floating(eps) acts on detect_via_pi (plan section 3) and
-    records the sweep verdict as an audit signal, counting disagreements in
-    detect_disagreements.  On benign components the value written into J is
-    the solve_easy fixed point under exact() and the PI fixed point under
-    floating() (equal on paper; the PI value avoids settled-by-tolerance
-    drift).  J(x) = +inf outside V_s is represented by absence from J."""
+    """Algorithm 4.1 + Algorithm 4.2 end to end: restriction, condensation
+    (with x_e absorbing), per-component folding + detection + solve, then
+    Algorithm 4.2 recovery and uniform-excess certificates."""
     _check_ctx(G, ctx)
     lam = ctx.lam(lam_in)
+    zero = ctx.num(0)
     R = reverse_reachable(G, xe)
     Gr = G.restrict(R)
-    J: Dict[State, Num] = {xe: ctx.num(0)}
+    J: Dict[State, Num] = {xe: zero}
     records: List[ComponentRecord] = []
     disagreements = 0
+    cond = condense(Gr, R, xe)
     if len(R) == 1:
         mu = {xe: (ue, xe)} if ue is not None else {}
-        return MasterResult(J, mu, R, records, 0)
-    cond = condense(Gr, R, xe)
+        return MasterResult(
+            J, mu, R, records, 0, cond=cond,
+            joint_optimal=True, sigma=zero, exc_actual=zero,
+            max_steps=0, bound_chain=zero, bound_geom=zero,
+        )
     has_cycle_by_cid: Dict[int, bool] = {}
     first_arcs_by_cid: Dict[int, Dict[State, Action]] = {}
+    rec_by_cid: Dict[int, ComponentRecord] = {}
     for cid in cond.reverse_topo:
         S = set(cond.components[cid])
         if xe in S:
             if len(S) == 1:
                 continue
             S, internal, e = fold_terminal(Gr, S, xe, lam, ctx)
+            exit_wit: Dict[State, Tuple[Input, State]] = {}
+            for x in sorted(S):
+                best_w, best_u = INF, None
+                for u, y, w in sorted(Gr.out.get(x, []), key=lambda t: t[0]):
+                    if y == xe and ctx.lt(w, best_w):
+                        best_w, best_u = w, u
+                if best_u is not None:
+                    exit_wit[x] = (best_u, xe)
         else:
-            internal, e = fold_component(Gr, S, J, lam, ctx)
+            internal, e, exit_wit = fold_component_with_exits(Gr, S, J, lam, ctx)
         easy = solve_easy(S, internal, e, lam, ctx)
         if ctx.name == "exact":
             verdict, detector, margin = easy.has_cycle_sweep, "sweep", None
             benign_labels = easy.labels
+            max_acc, bell_res, need_re = 0.0, 0.0, False
         else:
             det = detect_via_pi(S, internal, e, lam, ctx)
             verdict, detector, margin = det.has_cycle, "pi-tight", det.tight_margin
             benign_labels = det.V
+            max_acc = det.max_accepted_rel
+            bell_res = det.bellman_rel_resid
+            need_re = det.needs_exact_recheck
         disagree = verdict != easy.has_cycle_sweep
         if disagree:
             disagreements += 1
         has_cycle_by_cid[cid] = verdict
+        core_paths: Dict[State, List[Tuple[State, Action]]] = {}
         if verdict:
             core = solve_core(S, internal, e, lam, ctx)
             Jc = core.J
             first_arcs_by_cid[cid] = core.first_arc
+            core_paths = core.paths
         else:
             Jc = benign_labels
         for x, v in Jc.items():
             if not ctx.is_inf(v):
                 J[x] = v
-        records.append(ComponentRecord(
+        rec = ComponentRecord(
             S=S, e=e, has_cycle=verdict, detector=detector,
             sweeps=easy.sweeps, strict_sweeps=easy.strict_sweeps,
             sweep_verdict=easy.has_cycle_sweep, disagreement=disagree,
-            tight_margin=margin,
-        ))
-    mu = recover(Gr, cond, J, has_cycle_by_cid, first_arcs_by_cid, lam, ctx, xe, ue)
-    return MasterResult(J, mu, R, records, disagreements)
+            tight_margin=margin, cid=cid,
+            max_accepted_rel=max_acc, bellman_rel_resid=bell_res,
+            needs_exact_recheck=need_re,
+            exit_witness=exit_wit, core_paths=core_paths,
+        )
+        records.append(rec)
+        rec_by_cid[cid] = rec
+
+    mu, info_by_cid = recover(
+        Gr, cond, J, has_cycle_by_cid, first_arcs_by_cid, lam, ctx, xe, ue,
+        return_info=True,
+    )
+    sigma = zero
+    joint_opt = True
+    for cid, info in info_by_cid.items():
+        rec = rec_by_cid[cid]
+        rec.joint = info.joint
+        rec.s_star = info.s_star
+        rec.h_star = info.h_star
+        rec.tree = info.tree
+        rec.g0_reach = info.g0_reach
+        rec.g0_max_accepted_rel = info.g0_max_accepted_rel
+        rec.g0_min_rejected_rel = info.g0_min_rejected_rel
+        if info.g0_needs_exact_recheck:
+            rec.needs_exact_recheck = True
+        if not info.joint:
+            joint_opt = False
+        if ctx.lt(sigma, info.s_star):
+            sigma = info.s_star
+
+    # Chain upper bound eq. (4.10) by reverse-topological DP on G_scc
+    dag_out: Dict[int, List[int]] = defaultdict(list)
+    for a, b in cond.dag_edges:
+        dag_out[a].append(b)
+    dp_chain: Dict[int, Num] = {cond.xe_comp: zero}
+    bound_chain = zero
+    for cid in cond.reverse_topo:
+        if cid == cond.xe_comp and cid not in info_by_cid:
+            dp_chain[cid] = zero
+            continue
+        info = info_by_cid[cid]
+        comp_ub = (
+            info.s_star * (1 - lam ** info.h_star) / (1 - lam)
+            if info.h_star > 0 and ctx.lt(zero, info.s_star)
+            else zero
+        )
+        best_down = zero
+        for nxt_cid in dag_out.get(cid, ()):
+            dn = dp_chain.get(nxt_cid, zero)
+            if ctx.lt(best_down, dn):
+                best_down = dn
+        val_c = comp_ub + lam * best_down
+        dp_chain[cid] = val_c
+        if ctx.lt(bound_chain, val_c):
+            bound_chain = val_c
+
+    exc_actual, max_L, _ = evaluate_policy_excess(Gr, mu, J, R, xe, lam, ctx)
+    bound_geom = (
+        sigma * (1 - lam ** max_L) / (1 - lam)
+        if max_L > 0 and ctx.lt(zero, sigma)
+        else zero
+    )
+    return MasterResult(
+        J, mu, R, records, disagreements,
+        cond=cond, joint_optimal=joint_opt, sigma=sigma,
+        exc_actual=exc_actual, max_steps=max_L,
+        bound_chain=bound_chain, bound_geom=bound_geom,
+    )
 
 
 # ===========================================================================
